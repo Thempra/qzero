@@ -135,6 +135,19 @@ jobs:
           /opt/sonar-scanner-8.1.0.6389/bin/sonar-scanner \
             -Dsonar.host.url="$SONAR_URL" \
             -Dsonar.qualitygate.wait=true -Dsonar.scm.disabled=true || echo "SONAR_GATE_FAILED=1" >> "$GITHUB_ENV"
+      - name: CBOM (inventario criptográfico + postura PQC)
+        # El plugin sonar-cryptography escribe `cbom.json` al terminar el
+        # análisis si el quality profile del lenguaje tiene activa la regla
+        # "Cryptographic Inventory (CBOM)" (perfiles "Thempra CBOM", default).
+        # cbom_report.py clasifica por riesgo cuántico, anota el run y sube el
+        # inventario a DefectDojo como CycloneDX. No corta el job salvo que el
+        # repo ponga CBOM_ENFORCE=true (ver .security/cbom_report.py).
+        if: always()
+        env:
+          CBOM_ENFORCE: ${{ vars.CBOM_ENFORCE || 'false' }}
+        run: |
+          [ -f repo/.security/cbom_report.py ] || { echo "sin cbom_report.py — se omite"; exit 0; }
+          cd repo && python3 .security/cbom_report.py
       - name: Herramientas
         if: always()
         run: |
