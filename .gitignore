@@ -111,3 +111,6 @@ legacy/
 
 .taste-skill/
 !docs/assets/ledger.json
+
+# inventario CBOM generado por el CI
+cbom.json
