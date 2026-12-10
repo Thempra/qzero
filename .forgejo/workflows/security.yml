@@ -135,28 +135,28 @@ jobs:
           /opt/sonar-scanner-8.1.0.6389/bin/sonar-scanner \
             -Dsonar.host.url="$SONAR_URL" \
             -Dsonar.qualitygate.wait=true -Dsonar.scm.disabled=true || echo "SONAR_GATE_FAILED=1" >> "$GITHUB_ENV"
-      - name: CBOM (inventario criptográfico + postura PQC)
-        # El plugin sonar-cryptography escribe `cbom.json` al terminar el
-        # análisis si el quality profile del lenguaje tiene activa la regla
-        # "Cryptographic Inventory (CBOM)" (perfiles "Thempra CBOM", default).
-        # cbom_report.py clasifica por riesgo cuántico, anota el run y sube el
-        # inventario a DefectDojo como CycloneDX. No corta el job salvo que el
-        # repo ponga CBOM_ENFORCE=true (ver .security/cbom_report.py).
+      - name: CBOM (inventario criptografico + postura PQC)
+        # Tres fuentes: cbom.json del plugin sonar-cryptography, CBOMkit-theia
+        # (certificados y claves en ficheros) e inventario estatico del codigo.
+        # cbom_report.py clasifica por riesgo cuantico (NIST IR 8547 / CNSA 2.0),
+        # anota el run y sube el CBOM a DefectDojo como CycloneDX. No corta el
+        # job salvo que el repo ponga CBOM_ENFORCE=true.
         if: always()
         env:
           CBOM_ENFORCE: ${{ vars.CBOM_ENFORCE || 'false' }}
+          CBOMKIT_THEIA_URL: https://code.thempra.net/api/packages/Thempra/generic/cbomkit-theia/1.1.0/cbomkit-theia-linux-amd64
         run: |
-          if [ ! -f repo/.security/cbom_report.py ]; then echo "sin cbom_report.py — se omite"; exit 0; fi
+          if [ ! -f repo/.security/cbom_report.py ]; then echo "sin cbom_report.py - se omite"; exit 0; fi
           if ! command -v python3 >/dev/null 2>&1; then
             sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq python3 >/dev/null 2>&1 || true
           fi
           if ! command -v python3 >/dev/null 2>&1; then
-            echo "::warning title=CBOM::python3 no disponible en la imagen — se omite el informe"; exit 0
+            echo "::warning title=CBOM::python3 no disponible en la imagen - se omite el informe"; exit 0
           fi
           cd repo
           python3 .security/cbom_report.py; rc=$?
           if [ "$rc" -ne 0 ] && [ "$CBOM_ENFORCE" = "true" ]; then echo "::error title=CBOM::CBOM_ENFORCE activo y hay activos graves"; exit "$rc"; fi
-          if [ "$rc" -ne 0 ]; then echo "::warning title=CBOM::el informe CBOM falló (rc=$rc) — no bloqueante"; fi
+          if [ "$rc" -ne 0 ]; then echo "::warning title=CBOM::el informe CBOM fallo (rc=$rc) - no bloqueante"; fi
           exit 0
       - name: Herramientas
         if: always()
