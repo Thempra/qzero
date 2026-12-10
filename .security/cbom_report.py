@@ -3,40 +3,54 @@
 
 Lo invoca el workflow de seguridad justo después del paso de SonarQube.
 
-Dos fuentes de inventario, en este orden:
-  1. `cbom.json` del plugin `sonar-cryptography` (SonarQube plugin key `crypto`).
+Tres fuentes de inventario, combinadas y deduplicadas:
+
+  1. `cbom.json` del plugin `sonar-cryptography` (plugin key `crypto` de
+     SonarQube). Cubre usos de la librería `cryptography` (Python),
+     `javax.crypto` (Java) y `System.Security.Cryptography` (.NET).
      Se genera si el quality profile del lenguaje tiene activa la regla
      "Cryptographic Inventory (CBOM)" y el repo declara
-     `sonar.cryptoScanner.cbom=cbom`. Cubre usos de la librería `cryptography`,
-     `javax.crypto` y `System.Security.Cryptography`.
-  2. Inventario de respaldo por análisis estático: busca uso de criptografía en
-     la biblioteca estándar y en APIs nativas (hashlib, hmac, ssl, pbkdf2,
-     node:crypto, Go crypto/*, javax.crypto, System.Security, Dart crypto).
-     El plugin no detecta stdlib (pbkdf2_hmac, hmac.new, ssl.SSLContext), y sin
-     esto la mayoría de repos quedaría con CBOM vacío y el análisis cuántico no
-     aportaría nada.
+     `sonar.cryptoScanner.cbom=cbom`.
+
+  2. **CBOMkit-theia** (IBM Research) sobre el árbol de trabajo: detecta
+     certificados X.509, claves y material criptográfico real en ficheros
+     (`*.pem`, `*.crt`, `*.key`, `*.p12`, keystores...), que es justo lo que
+     el plugin de Sonar *no* ve porque no analiza ficheros de material.
+     El binario se descarga del paquete genérico de Forgejo
+     (`CBOMKIT_THEIA_URL`) y se cachea en `/tmp`. Si no se puede descargar,
+     se degrada a warning y se continúa.
+
+  3. Inventario de respaldo por análisis estático del código fuente: busca
+     uso de criptografía en bibliotecas estándar y APIs nativas
+     (hashlib, hmac, ssl, pbkdf2_hmac, node:crypto, Go crypto/*, JCA,
+     System.Security, Dart crypto). Necesario porque el plugin de Sonar no
+     detecta stdlib y la mayoría de repos quedaría con CBOM vacío.
 
 Qué hace:
-  1. Reúne los activos (plugin + respaldo), sin duplicar.
+  1. Reúne los activos de las tres fuentes sin duplicar.
   2. Clasifica cada uno por riesgo cuántico (NIST IR 8547 / CNSA 2.0):
      ROTO (MD5/SHA-1/DES/RC4...), SHOR (RSA/ECC/DH/DSA/EdDSA...),
-     GROVER (simétricos <=128 bits), OK.
-  3. Emite ::warning por hallazgo y una tabla de resumen en el run.
-  4. Sube el CBOM (CycloneDX 1.6) a DefectDojo como "CycloneDX Scan",
-     test_title "CBOM", de modo que el inventario queda versionado junto al
-     resto de hallazgos.
+     GROVER (simétricos <=128 bits / PRNG no criptográfica), OK.
+  3. Emite ::warning por hallazgo grave y una tabla de resumen en el run.
+  4. Escribe el CBOM agregado (CycloneDX 1.6) y lo sube a DefectDojo como
+     "CycloneDX Scan" con `test_title=CBOM`.
   5. Corta el job sólo si CBOM_ENFORCE=true y hay activos ROTO o SHOR.
 
 Variables: DOJO_URL, DOJO_API_TOKEN, PROJECT_KEY, COMMIT_SHA (opt),
-BRANCH (opt), CBOM_ENFORCE ('true' para cortar), CBOM_SCAN=off para omitir.
+BRANCH/REF_NAME (opt), CBOM_ENFORCE ('true' para cortar), CBOM_SCAN=off
+para omitir, CBOM_THEIA=off para no usar CBOMkit-theia, CBOM_ROOT (raíz),
+CBOMKIT_THEIA_URL (origen del binario).
 
 Salida: exit 0 salvo CBOM_ENFORCE=true con hallazgos graves. Nunca rompe el
-job por un fallo de red al subir a DefectDojo (se degrada a warning).
+job por un fallo de red al descargar theia o al subir a DefectDojo.
 """
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,9 +67,16 @@ BRANCH = os.environ.get("REF_NAME") or os.environ.get("BRANCH") or ""
 DOJO = os.environ.get("DOJO_URL", "").rstrip("/")
 TOKEN = os.environ.get("DOJO_API_TOKEN", "")
 ENFORCE = os.environ.get("CBOM_ENFORCE", "false").lower() in ("1", "true", "yes")
+USE_THEIA = os.environ.get("CBOM_THEIA", "on").lower() not in ("off", "0", "false")
 SCAN_TYPE = "CycloneDX Scan"
 TEST_TITLE = "CBOM"
 ROOT = Path(os.environ.get("CBOM_ROOT", ".")).resolve()
+THEIA_URL = os.environ.get(
+    "CBOMKIT_THEIA_URL",
+    "https://code.thempra.net/api/packages/Thempra/generic/cbomkit-theia/"
+    "1.1.0/cbomkit-theia-linux-amd64",
+)
+THEIA_LOCAL = Path(os.environ.get("CBOMKIT_THEIA_BIN", "/tmp/cbomkit-theia"))
 
 # --- Clasificación por riesgo cuántico -------------------------------------
 # Shor rompe la clave pública (RSA/ECC/DH/DSA/EdDSA): migrar a PQC (ML-KEM,
@@ -72,8 +93,7 @@ SHOR = (
 )
 GROVER_WEAK = {"aes-128", "aes128", "aes_128", "chacha20", "sha-224", "sha224", "hmac-sha1"}
 
-# Señales de criptografía por lenguaje -> (nombre, categoría, riesgo base)
-# (regex, lang, name, kind, quantum_hint)
+# Señales de criptografía por lenguaje -> (regex, lang, name, kind, quantum_hint)
 SIGNATURES = [
     # Python stdlib
     (r"\bhashlib\.md5\b", "py", "MD5", "hash", "broken"),
@@ -165,14 +185,20 @@ def find_plugin_cbom():
             data = json.loads(c.read_text())
         except Exception:
             continue
-        if data.get("components"):
-            return c, data
+        if not data.get("components"):
+            continue
+        # Ignorar el CBOM que generó este mismo script en una ejecución previa:
+        # si no, el inventario estático se lee como si viniera del plugin.
+        tools = [t.get("name", "") for t in (data.get("metadata") or {}).get("tools", [])]
+        if "cbom_report.py" in tools:
+            continue
+        return c, data
     return None, None
 
 
 def assets_from_plugin(bom):
     out = []
-    for comp in bom.get("components", []):
+    for comp in bom.get("components", []) or []:
         cp = comp.get("cryptoProperties") or {}
         ap = cp.get("algorithmProperties") or {}
         name = comp.get("name") or ap.get("algorithmSuite") or "desconocido"
@@ -190,11 +216,131 @@ def assets_from_plugin(bom):
     return out
 
 
-# --- Fuente 2: inventario estático de respaldo ----------------------------
+# --- Fuente 2: CBOMkit-theia (material criptográfico en ficheros) ----------
+def theia_binary():
+    """Devuelve la ruta a un cbomkit-theia ejecutable, o None."""
+    if not USE_THEIA:
+        return None
+    if THEIA_LOCAL.is_file() and os.access(THEIA_LOCAL, os.X_OK):
+        return THEIA_LOCAL
+    onpath = shutil.which("cbomkit-theia")
+    if onpath:
+        return Path(onpath)
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="theia-")) / "cbomkit-theia"
+        req = Request(THEIA_URL, headers={"User-Agent": "cbom_report.py/3"})
+        with urlopen(req, timeout=180) as r, open(tmp, "wb") as fh:
+            shutil.copyfileobj(r, fh)
+        tmp.chmod(0o755)
+        try:
+            THEIA_LOCAL.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tmp, THEIA_LOCAL)
+            THEIA_LOCAL.chmod(0o755)
+            return THEIA_LOCAL
+        except Exception:
+            return tmp
+    except (HTTPError, URLError, TimeoutError, OSError) as e:
+        warn(f"CBOMkit-theia no disponible ({e}); se omite el escaneo de material")
+        return None
+
+
+def staged_tree():
+    """Copia sólo los ficheros versionados a un directorio temporal.
+
+    theia no tiene exclusiones: sin esto escanea `.venv/`, `node_modules/` y
+    demás, y devuelve 250+ certificados de la CA bundle de certifi que no son
+    deuda propia. En CI el workspace está limpio, pero localmente no.
+    """
+    try:
+        res = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
+                             capture_output=True, timeout=120)
+        if res.returncode != 0 or not res.stdout:
+            return None
+        names = [n for n in res.stdout.decode(errors="ignore").split("\0") if n]
+        tmp = Path(tempfile.mkdtemp(prefix="cbom-src-"))
+        copied = 0
+        for rel in names:
+            if any(part in SKIP_DIRS for part in Path(rel).parts):
+                continue
+            src = ROOT / rel
+            if not src.is_file() or src.is_symlink():
+                continue
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(src, dst)
+                copied += 1
+            except OSError:
+                continue
+        return tmp if copied else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def assets_from_theia(binary):
+    """Ejecuta `cbomkit-theia dir` sobre el código versionado."""
+    target = staged_tree() or ROOT
+    cmd = [str(binary), "dir", str(target), "-p", "certificates"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        warn(f"CBOMkit-theia falló al ejecutarse ({e})")
+        return [], None
+    if res.returncode != 0:
+        warn(f"CBOMkit-theia rc={res.returncode}: {(res.stderr or '')[-200:]}")
+    try:
+        bom = json.loads(res.stdout or "{}")
+    except ValueError:
+        warn("CBOMkit-theia no devolvió JSON válido")
+        return [], None
+
+    out = []
+    for comp in bom.get("components", []) or []:
+        cp = comp.get("cryptoProperties") or {}
+        ast_type = cp.get("assetType") or "unknown"
+        name = comp.get("name") or "desconocido"
+        cert = cp.get("certificateProperties") or {}
+        material = cp.get("relatedCryptoMaterialProperties") or {}
+        ap = cp.get("algorithmProperties") or {}
+        locs = [o.get("location", "") for o in (comp.get("evidence") or {}).get("occurrences", []) or []]
+        locs = [l[len(str(target)) + 1:] if l.startswith(str(target) + "/") else l for l in locs]
+        # El material real (claves, certificados) hereda el riesgo de su
+        # algoritmo: RSA/ECC -> Shor; AES/ChaCha -> Grover si son cortos.
+        probe = " ".join(filter(None, [
+            name,
+            cert.get("signatureAlgorithmRef", ""),
+            material.get("type", ""),
+            ap.get("algorithmSuite", ""),
+            comp.get("description", ""),
+            ap.get("primitive", ""),
+        ]))
+        level, why = classify(probe)
+        if ast_type == "related-crypto-material" and material.get("type") == "token":
+            # Tokens/secretos: los cubre gitleaks; no son postura PQC.
+            continue
+        out.append({
+            "name": name,
+            "kind": ast_type,
+            "level": level,
+            "why": why,
+            "source": "cbomkit-theia",
+            "primitive": ap.get("primitive") or material.get("type", ""),
+            "bits": ap.get("parameterSetIdentifier", ""),
+            "ocurrences": max(1, len(locs)),
+            "files_sample": sorted({l for l in locs if l})[:5],
+            "files_total": len({l for l in locs if l}),
+        })
+    if out:
+        print(f"CBOMkit-theia: {len(out)} activos de material criptográfico")
+    else:
+        print("CBOMkit-theia: sin certificados ni claves en el árbol")
+    return out, bom
+
+
+# --- Fuente 3: inventario estático de respaldo ----------------------------
 def static_assets():
     """Recorre el repo buscando firmas criptográficas en código fuente."""
     try:
-        import subprocess
         listing = subprocess.run(
             ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, timeout=60
         )
@@ -204,7 +350,6 @@ def static_assets():
     if not files:
         files = [p for p in ROOT.rglob("*") if p.is_file()]
 
-    # (name, kind, files-set) para deduplicar por activo, no por uso
     found = {}
     for f in files:
         if f.suffix.lower() not in TEXT_EXT:
@@ -244,21 +389,32 @@ def static_assets():
 
 
 # --- CBOM CycloneDX -------------------------------------------------------
-def cyclonedx(assets, plugin_bom):
+def cyclonedx(assets, sources):
     comps = []
     for a in assets:
+        kind = a.get("kind") or "algorithm"
+        if kind not in ("algorithm", "certificate", "protocol", "related-crypto-material"):
+            kind = "algorithm"
+        props = {"assetType": kind}
+        if kind == "algorithm":
+            props["algorithmProperties"] = {
+                "primitive": a.get("primitive") or "other",
+                "parameterSetIdentifier": str(a.get("bits") or ""),
+            }
         comp = {
             "type": "cryptographic-asset",
-            "bom-ref": f"cbom-{uuid.uuid5(uuid.NAMESPACE_URL, a['name'] + a['kind'])}",
+            "bom-ref": f"cbom-{uuid.uuid5(uuid.NAMESPACE_URL, a['name'] + kind)}",
             "name": a["name"],
-            "cryptoProperties": {
-                "assetType": "algorithm",
-                "algorithmProperties": {
-                    "primitive": a.get("primitive") or a["kind"],
-                    "parameterSetIdentifier": str(a.get("bits") or ""),
-                },
-            },
+            "cryptoProperties": props,
+            "properties": [
+                {"name": "thempra:quantum-risk", "value": a["level"]},
+                {"name": "thempra:source", "value": a["source"]},
+            ],
         }
+        if a.get("files_total"):
+            comp["evidence"] = {"occurrences": [
+                {"location": loc} for loc in (a.get("files_sample") or [])[:5]
+            ]}
         comps.append(comp)
     meta = {
         "bomFormat": "CycloneDX",
@@ -268,16 +424,15 @@ def cyclonedx(assets, plugin_bom):
         "metadata": {
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "component": {"type": "application", "name": PRODUCT},
-            "tools": [{"name": "cbom_report.py", "version": "2.0"}],
+            "tools": [{"name": "cbom_report.py", "version": "3.0"}],
             "properties": [
                 {"name": "thempra:posture", "value": "post-quantum"},
                 {"name": "thempra:basis", "value": "NIST IR 8547 / CNSA 2.0"},
+                {"name": "thempra:sources", "value": ", ".join(sources)},
             ],
         },
         "components": comps,
     }
-    if plugin_bom and plugin_bom.get("metadata"):
-        meta["metadata"]["tools"].append({"name": "sonar-cryptography"})
     return meta
 
 
@@ -300,7 +455,6 @@ def dojo_upload(cbom_bytes):
             return json.loads(body) if body.strip() else {}
 
     try:
-        # producto
         found = api("GET", f"/products/?name={PRODUCT}&limit=5")
         prod = next((p for p in found.get("results", []) if p["name"] == PRODUCT), None)
         if not prod:
@@ -313,7 +467,6 @@ def dojo_upload(cbom_bytes):
             print(f"producto DefectDojo creado: {PRODUCT} (id {prod['id']})")
         pid = prod["id"]
 
-        # engagement CBOM persistente
         engs = api("GET", f"/engagements/?product={pid}&limit=200")
         eng = next((e for e in engs.get("results", []) if e["name"] == "CBOM"), None)
         if not eng:
@@ -371,30 +524,59 @@ def main():
         warn(f"CBOM_ROOT no existe: {ROOT}")
         return 0
 
+    sources = []
+    assets = []
+
     plugin_path, plugin_bom = find_plugin_cbom()
-    assets = assets_from_plugin(plugin_bom) if plugin_bom else []
     if plugin_bom:
-        print(f"Inventario del plugin: {plugin_path} ({len(assets)} activos)")
-    else:
-        print("Sin cbom.json del plugin; inventario por análisis estático")
+        got = assets_from_plugin(plugin_bom)
+        print(f"Fuente 1 — plugin sonar-cryptography: {plugin_path} ({len(got)} activos)")
+        assets += got
+        sources.append("sonar-cryptography")
+
+    binary = theia_binary()
+    if binary:
+        got, _bom = assets_from_theia(binary)
+        assets += got
+        if got:
+            sources.append("cbomkit-theia")
 
     static = static_assets()
-    known = {norm(a["name"]) for a in assets}
-    added = [a for a in static if norm(a["name"]) not in known]
-    assets += added
+    print(f"Fuente 3 — análisis estático: {len(static)} activos")
+    assets += static
+    if static:
+        sources.append("analisis-estatico")
+
+    # Dedup por (nombre normalizado, tipo), conservando el peor nivel.
+    order = {"broken": 0, "shor": 1, "grover": 2, "ok": 3}
+    merged = {}
+    for a in assets:
+        key = (norm(a["name"]), a.get("kind") or "algorithm")
+        cur = merged.get(key)
+        if not cur:
+            merged[key] = a
+            continue
+        if order[a["level"]] < order[cur["level"]]:
+            a["source"] = f"{cur['source']}+{a['source']}"
+            merged[key] = a
+        else:
+            cur.setdefault("files_total", 0)
+            cur["files_total"] = max(cur.get("files_total") or 0, a.get("files_total") or 0)
+            cur["ocurrences"] = (cur.get("ocurrences") or 0) + (a.get("ocurrences") or 0)
+    assets = list(merged.values())
 
     if not assets:
         print("Sin activos criptográficos detectados. No se genera CBOM.")
         return 0
 
-    order = {"broken": 0, "shor": 1, "grover": 2, "ok": 3}
     assets.sort(key=lambda a: (order[a["level"]], a["name"]))
 
     print(f"\nInventario criptográfico de {PRODUCT} ({len(assets)} activos):")
-    print(f"{'activo':34} {'riesgo':8} {'fuente':18} detalle")
+    print(f"{'activo':34} {'riesgo':8} {'fuente':34} detalle")
     for a in assets:
-        extra = a.get("files_total") and f"{a['files_total']} ficheros" or a.get("primitive", "")
-        print(f"{a['name'][:33]:34} {a['level']:8} {a['source']:18} {extra}")
+        extra = (f"{a['files_total']} ficheros" if a.get("files_total")
+                 else a.get("primitive", ""))
+        print(f"{a['name'][:33]:34} {a['level']:8} {a['source'][:33]:34} {extra}")
         if a["level"] in ("broken", "shor"):
             warn(f"{a['name']} — {a['why']}. Migrar a PQC (ML-KEM/ML-DSA/SLH-DSA) o a simétrico >=256 bits")
 
@@ -402,7 +584,7 @@ def main():
     print(f"\nResumen: ROTO={counts['broken']} SHOR={counts['shor']} "
           f"GROVER={counts['grover']} OK={counts['ok']}")
 
-    bom = cyclonedx(assets, plugin_bom)
+    bom = cyclonedx(assets, sources)
     out = ROOT / "cbom.json"
     bom_bytes = json.dumps(bom, indent=2).encode()
     out.write_bytes(bom_bytes)
