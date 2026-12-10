@@ -21,7 +21,7 @@ concurrency:
 jobs:
   scan:
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 40
     container:
       image: cimg/base:current
     # Requerido para que Forgejo inyecte ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN.
