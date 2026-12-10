@@ -119,9 +119,9 @@ jobs:
           # oficial: no depende del mirror ni del Node embebido del scanner.
           NODE_BIN=/opt/node/bin/node
           if [ ! -x "$NODE_BIN" ]; then
-            curl -fsSL -o /tmp/node.tar.xz https://nodejs.org/dist/v20.18.1/node-v20.18.1-linux-x64.tar.xz \
+            curl -fsSL -o /tmp/node.tar.xz https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz \
               && sudo tar -xJf /tmp/node.tar.xz -C /opt \
-              && sudo mv /opt/node-v20.18.1-linux-x64 /opt/node || NODE_BIN=""
+              && sudo mv /opt/node-v22.24.0-linux-x64 /opt/node || NODE_BIN=""
           fi
           [ -n "$NODE_BIN" ] && "$NODE_BIN" -v || echo "::warning title=Sonar::sin Node, el análisis JS/TS puede fallar"
           # binaries.sonarsource.com da 403 sin UA; Maven Central es fiable.
