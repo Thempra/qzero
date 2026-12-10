@@ -113,7 +113,7 @@ jobs:
           if [ ! -f repo/sonar-project.properties ]; then
             echo "Sin sonar-project.properties — se omite (no analizado en Sonar)."; exit 0
           fi
-          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq openjdk-17-jre-headless unzip>/dev/null
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq openjdk-17-jre-headless unzip >/dev/null
           # Sonar necesita un Node para analizar JS/TS y el `nodejs` del repo
           # de la imagen sale roto (`node -v` exit -1). Se baja el binario
           # oficial: no depende del mirror ni del Node embebido del scanner.
