@@ -437,6 +437,22 @@ def cyclonedx(assets, sources):
 
 
 # --- DefectDojo -----------------------------------------------------------
+def attach(test_id, cbom_bytes, api):
+    """Adjunta el cbom.json al test (`POST /tests/<id>/files/`)."""
+    boundary = "----cbomatt" + uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\ncbom.json\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"cbom.json\"\r\nContent-Type: application/json\r\n\r\n"
+    ).encode() + cbom_bytes + f"\r\n--{boundary}--\r\n".encode()
+    try:
+        api("POST", f"/tests/{test_id}/files/", raw=body,
+            ctype=f"multipart/form-data; boundary={boundary}")
+        print(f"cbom.json adjuntado al test {test_id}")
+    except (HTTPError, URLError, TimeoutError, ValueError) as e:
+        warn(f"no se pudo adjuntar cbom.json al test {test_id} ({e})")
+
+
 def dojo_upload(cbom_bytes):
     if not (DOJO and TOKEN):
         warn("sin DOJO_URL/DOJO_API_TOKEN: el CBOM no se sube a DefectDojo")
@@ -503,7 +519,13 @@ def dojo_upload(cbom_bytes):
         body = head + filepart + cbom_bytes + f"\r\n--{boundary}--\r\n".encode()
         res = api("POST", "/import-scan/", raw=body,
                   ctype=f"multipart/form-data; boundary={boundary}")
-        print(f"CBOM subido a DefectDojo: test {res.get('test')} en engagement {eid} ({PRODUCT})")
+        test_id = res.get("test")
+        print(f"CBOM subido a DefectDojo: test {test_id} en engagement {eid} ({PRODUCT})")
+        # `import-scan` de CycloneDX devuelve 0 findings (los activos criptográficos
+        # no son vulnerabilidades), así que el inventario se adjunta al test para
+        # que quede consultable y descargable desde DefectDojo.
+        if test_id:
+            attach(test_id, cbom_bytes, api)
         return res
     except (HTTPError, URLError, TimeoutError, ValueError) as e:
         detail = ""
