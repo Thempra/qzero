@@ -42,7 +42,7 @@ jobs:
     steps:
       - name: Checkout
         run: |
-          echo "192.168.50.5 code.thempra.net dojo.thempra.net sast.thempra.net" | sudo tee -a /etc/hosts >/dev/null
+          echo "192.168.50.5 code.thempra.net dojo.thempra.net sast.thempra.net vault.thempra.net" | sudo tee -a /etc/hosts >/dev/null
           REPO_URL="https://x-access-token:${GH_TOK}@code.thempra.net/${REPO_PATH}.git"
           # Clavar el SHA disparado: evita inconsistencias entre ramas cuando el
           # workflow se rollout en una rama y el push va por otra.
