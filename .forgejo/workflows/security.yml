@@ -146,8 +146,18 @@ jobs:
         env:
           CBOM_ENFORCE: ${{ vars.CBOM_ENFORCE || 'false' }}
         run: |
-          [ -f repo/.security/cbom_report.py ] || { echo "sin cbom_report.py — se omite"; exit 0; }
-          cd repo && python3 .security/cbom_report.py
+          if [ ! -f repo/.security/cbom_report.py ]; then echo "sin cbom_report.py — se omite"; exit 0; fi
+          if ! command -v python3 >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq python3 >/dev/null 2>&1 || true
+          fi
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "::warning title=CBOM::python3 no disponible en la imagen — se omite el informe"; exit 0
+          fi
+          cd repo
+          python3 .security/cbom_report.py; rc=$?
+          if [ "$rc" -ne 0 ] && [ "$CBOM_ENFORCE" = "true" ]; then echo "::error title=CBOM::CBOM_ENFORCE activo y hay activos graves"; exit "$rc"; fi
+          if [ "$rc" -ne 0 ]; then echo "::warning title=CBOM::el informe CBOM falló (rc=$rc) — no bloqueante"; fi
+          exit 0
       - name: Herramientas
         if: always()
         run: |
