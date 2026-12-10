@@ -113,7 +113,12 @@ jobs:
           if [ ! -f repo/sonar-project.properties ]; then
             echo "Sin sonar-project.properties — se omite (no analizado en Sonar)."; exit 0
           fi
-          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq openjdk-17-jre-headless unzip >/dev/null
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq openjdk-17-jre-headless unzip nodejs >/dev/null
+          # Sonar descarga su propio Node embebido para analizar JS/TS; si esa
+          # descarga falla (`Embedded Node.js failed to deploy`) el motor entero
+          # aborta y el job acaba en rojo sin relación con el código. Se le da
+          # el Node del sistema para que no dependa de la red.
+          NODE_BIN=$(command -v node || true)
           # binaries.sonarsource.com da 403 sin UA; Maven Central es fiable.
           curl -fsSL -o /tmp/sonar.zip https://repo1.maven.org/maven2/org/sonarsource/scanner/cli/sonar-scanner-cli/8.1.0.6389/sonar-scanner-cli-8.1.0.6389.zip
           sudo unzip -q -o /tmp/sonar.zip -d /opt
@@ -134,6 +139,7 @@ jobs:
           # contenedor y por `ps`).
           /opt/sonar-scanner-8.1.0.6389/bin/sonar-scanner \
             -Dsonar.host.url="$SONAR_URL" \
+            ${NODE_BIN:+-Dsonar.nodejs.executable="$NODE_BIN"} \
             -Dsonar.qualitygate.wait=true -Dsonar.scm.disabled=true || echo "SONAR_GATE_FAILED=1" >> "$GITHUB_ENV"
       - name: CBOM (inventario criptografico + postura PQC)
         # Tres fuentes: cbom.json del plugin sonar-cryptography, CBOMkit-theia
