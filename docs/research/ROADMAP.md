@@ -168,6 +168,8 @@ Run **703** (`main`, `2e55999`) `success` → el reimport cierra los 4 en Defect
 
 Moraleja que ya costó dos veces: **con Sonar CE + DefectDojo sobre una sola rama, arreglar `dev` no arregla `main`, y el escáner siempre tiene razón sobre el commit que miró.** Antes de "reabrir un arreglo", comprobar el `commit_hash` del test.
 
+**Las 12 issues de Sonar `python:S6663` y el reavivado de semgrep, cerrados (2026-12-22).** Las issues #22–#33 eran todas la misma regla: `_flow_row_to_dict` indexaba un `sqlite3.Row`, que no declara `__index__`; Sonar lo marcaba en `hub.py:766-780`. Arreglo `69941a2`: `aggregate_flows` materializa las filas a `dict` (<=200 por petición) antes de indexar y el tipo del parámetro pasa a `Dict`. Run 1191 (`dev`) `success`: S6663 abiertas 0, gate `OK` (cobertura 82,6 %, 0 bugs). El finding 9449 de semgrep era otra vez un literal del esquema WebSocket sin cifrar **en la prosa del roadmap** (línea 126); arreglado en `80c626a`, run 1192 `success`, finding mitigado y #34 cerrada. 438 passed, 10 skipped.
+
 ---
 
 ## 6. Riesgos abiertos
