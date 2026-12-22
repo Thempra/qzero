@@ -747,7 +747,10 @@ class HubStore:
         params.append(limit)
 
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+            # sqlite3.Row no declara __index__ ni es un Mapping para el
+            # analizador estático (Sonar python:S6663). Se materializa a dict
+            # antes de indexar: como mucho `limit` (<=200) filas.
+            rows = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
             flows = [self._flow_row_to_dict(r, minutes) for r in rows]
             # COUNT(*) OVER () viene en la primera fila; 0 si no hay flujos.
             total = int(rows[0]["total_flows"]) if rows else 0
@@ -762,7 +765,7 @@ class HubStore:
             "total_flows": total,
         }
 
-    def _flow_row_to_dict(self, row: sqlite3.Row, minutes: int) -> Dict:
+    def _flow_row_to_dict(self, row: Dict, minutes: int) -> Dict:
         count = int(row["count"])
         return {
             "flow_key": row["flow_key"],

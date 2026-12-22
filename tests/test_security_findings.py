@@ -141,3 +141,40 @@ def test_api_dockerfile_runs_as_non_root():
     user = _final_user(REPO / "Dockerfile")
     assert user is not None, "Dockerfile sin USER: el proceso corre como root"
     assert user.split(":")[0] not in ("root", "0")
+
+
+# ── Sonar python:S6663: sqlite3.Row no es un índice válido ────────────────────
+
+def test_flow_row_to_dict_does_not_index_sqlite_row():
+    """Las filas de flujos se pasan como dict, no como sqlite3.Row.
+
+    ``sqlite3.Row`` no declara ``__index__``; Sonar (python:S6663) marcaba
+    cada ``row["campo"]`` como BUG MAJOR. ``aggregate_flows`` debe convertir
+    cada fila antes de indexarla, y el helper debe funcionar con un dict.
+    """
+    import inspect
+
+    src = inspect.getsource(hub_mod.HubStore.aggregate_flows)
+    assert "dict(r) for r in" in src, "aggregate_flows debe materializar las filas a dict"
+    assert "sqlite3.Row" not in inspect.getsource(
+        hub_mod.HubStore._flow_row_to_dict
+    ), "_flow_row_to_dict no debe tipar la fila como sqlite3.Row"
+
+    row = {
+        "flow_key": "10.0.0.1,10.0.0.2,443,6",
+        "src": "10.0.0.1",
+        "dst": "10.0.0.2",
+        "dst_port": 443,
+        "protocol": 6,
+        "count": 3,
+        "sev_rank": 1,
+        "score_max": 42.5,
+        "first_seen": "2026-01-01T00:00:00+00:00",
+        "last_seen": "2026-01-01T00:01:00+00:00",
+        "state": "nuevo",
+        "note": None,
+    }
+    out = hub_mod.HubStore._flow_row_to_dict(None, row, 60)
+    assert out["dst_port"] == 443
+    assert out["count"] == 3
+    assert out["score_max"] == 42.5
